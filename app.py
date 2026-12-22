@@ -20,7 +20,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("king_of_gold")
 
 # Configure this in Render Environment Variables.
-API_KEY = os.getenv("Sft_vrEyngZNWASHSioRz8Lx0Cr_b4bCRrHjSo15amxb5_w", "").strip()
+API_KEY = "Sft_vrEyngZNWASHSioRz8Lx0Cr_b4bCRrHjSo15amxb5_w".strip()
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
