@@ -3,7 +3,8 @@ import os
 import asyncio
 import json
 import time
-from datetime import datetime, timezone
+
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 # KING OF GOLD — CONFIGURATION
 # =====================================================
 
-# Insert your rotated SiftingIO API key locally.
+# Insert your rotated SiftingIO key here.
 KEY = "sft_vrEyngZNWASHSioRz8Lx0Cr_b4bCRrHjSo15amxb5_w"
 
 BASE = "https://api.sifting.io"
@@ -34,11 +35,11 @@ POLL = int(os.getenv("POLL_CANDLES_SECONDS", "30"))
 
 app = FastAPI(
     title="KING OF GOLD API",
-    version="1.0.2"
+    version="1.0.3"
 )
 
 # =====================================================
-# CORS — ALLOW GITHUB PAGES
+# CORS
 # =====================================================
 
 app.add_middleware(
@@ -51,7 +52,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Frontend files are in the repository root.
 WEB = Path(__file__).resolve().parent
 
 clients: set[WebSocket] = set()
@@ -118,21 +118,22 @@ async def notify(message: str):
 
     try:
         async with httpx.AsyncClient(timeout=10) as c:
-            r = await c.post(
+            response = await c.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
                 json={
                     "chat_id": chat,
                     "text": message
                 }
             )
-            r.raise_for_status()
+
+            response.raise_for_status()
 
     except Exception as e:
         state["last_error"] = f"Telegram: {e}"
 
 
 # =====================================================
-# MARKET DATA
+# HISTORICAL DATA PARSING
 # =====================================================
 
 def rows_from_payload(data: Any):
@@ -157,14 +158,17 @@ def rows_from_payload(data: Any):
 
 def normalize_bar(x):
     if isinstance(x, list) and len(x) >= 5:
-        return {
-            "t": x[0],
-            "o": float(x[1]),
-            "h": float(x[2]),
-            "l": float(x[3]),
-            "c": float(x[4]),
-            "v": float(x[5]) if len(x) > 5 else 0
-        }
+        try:
+            return {
+                "t": x[0],
+                "o": float(x[1]),
+                "h": float(x[2]),
+                "l": float(x[3]),
+                "c": float(x[4]),
+                "v": float(x[5]) if len(x) > 5 else 0
+            }
+        except (TypeError, ValueError):
+            return None
 
     if not isinstance(x, dict):
         return None
@@ -189,31 +193,66 @@ def normalize_bar(x):
         return None
 
 
-async def get_json(path, params=None):
-    if not KEY or KEY == "INSERT_YOUR_NEW_SIFTINGIO_KEY_HERE":
-        raise RuntimeError("SIFTINGIO API key is not configured")
+# =====================================================
+# HTTP API REQUEST
+# =====================================================
 
-    async with httpx.AsyncClient(timeout=15) as c:
+async def get_json(path, params=None):
+
+    if (
+        not KEY
+        or KEY == "INSERT_YOUR_NEW_SIFTINGIO_KEY_HERE"
+    ):
+        raise RuntimeError(
+            "SIFTINGIO API key is not configured"
+        )
+
+    async with httpx.AsyncClient(timeout=20) as c:
+
         response = await c.get(
             BASE + path,
             params=params,
             headers={
                 "X-API-Key": KEY,
+                "Accept": "application/json",
                 "Accept-Encoding": "gzip"
             }
         )
 
-        response.raise_for_status()
-        return response.json()
+        if response.is_error:
+            raise RuntimeError(
+                f"SiftingIO HTTP {response.status_code}: "
+                f"{response.text[:1000]}"
+            )
 
+        try:
+            return response.json()
+
+        except ValueError:
+            raise RuntimeError(
+                "SiftingIO returned invalid JSON"
+            )
+
+
+# =====================================================
+# HISTORICAL CANDLE FETCHER
+# =====================================================
 
 async def fetch_bars(interval):
+
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=30)
+
+    params = {
+        "start": start.strftime("%Y-%m-%d"),
+        "end": end.strftime("%Y-%m-%d"),
+        "interval": interval,
+        "limit": 200
+    }
+
     data = await get_json(
         "/v1/hist/commodities/XAUUSD/bars",
-        {
-            "interval": interval,
-            "limit": 200
-        }
+        params
     )
 
     parsed = [
@@ -243,10 +282,12 @@ async def fetch_bars(interval):
 # =====================================================
 
 def ema(values, period):
+
     if len(values) < period:
         return None
 
     k = 2 / (period + 1)
+
     value = sum(values[:period]) / period
 
     for x in values[period:]:
@@ -256,12 +297,14 @@ def ema(values, period):
 
 
 def atr(bars, period=14):
+
     if len(bars) < period + 1:
         return None
 
     ranges = []
 
     for i in range(1, len(bars)):
+
         current = bars[i]
         previous = bars[i - 1]
 
@@ -279,6 +322,7 @@ def atr(bars, period=14):
 # =====================================================
 
 def build_setup():
+
     global active_setup
 
     h1 = candles["1h"]
@@ -286,9 +330,11 @@ def build_setup():
     m5 = candles["5m"]
 
     if min(len(h1), len(m15), len(m5)) < 55:
+
         state["bias"] = "INSUFFICIENT HISTORY"
         state["setup"] = None
         active_setup = None
+
         return
 
     closes = [b["c"] for b in h1]
@@ -298,19 +344,27 @@ def build_setup():
 
     bias = (
         "BULLISH"
-        if e20 is not None and e50 is not None
-        and e20 > e50 and closes[-1] > e20
+        if e20 is not None
+        and e50 is not None
+        and e20 > e50
+        and closes[-1] > e20
+
         else "BEARISH"
-        if e20 is not None and e50 is not None
-        and e20 < e50 and closes[-1] < e20
+        if e20 is not None
+        and e50 is not None
+        and e20 < e50
+        and closes[-1] < e20
+
         else "NEUTRAL"
     )
 
     state["bias"] = bias
 
     if bias == "NEUTRAL":
+
         active_setup = None
         state["setup"] = None
+
         return
 
     recent = m15[-12:-1]
@@ -322,18 +376,24 @@ def build_setup():
     long_ok = (
         bias == "BULLISH"
         and last["l"] < prior_low
-        and last["c"] > max(x["h"] for x in recent[-5:])
+        and last["c"] > max(
+            x["h"] for x in recent[-5:]
+        )
     )
 
     short_ok = (
         bias == "BEARISH"
         and last["h"] > prior_high
-        and last["c"] < min(x["l"] for x in recent[-5:])
+        and last["c"] < min(
+            x["l"] for x in recent[-5:]
+        )
     )
 
     if not long_ok and not short_ok:
+
         active_setup = None
         state["setup"] = None
+
         return
 
     direction = "BUY" if long_ok else "SELL"
@@ -341,7 +401,10 @@ def build_setup():
     gap = None
 
     for i in range(max(2, len(m5) - 8), len(m5)):
-        a, b, c = m5[i - 2], m5[i - 1], m5[i]
+
+        a = m5[i - 2]
+        b = m5[i - 1]
+        c = m5[i]
 
         if direction == "BUY" and c["l"] > a["h"]:
             gap = (a["h"], c["l"])
@@ -350,11 +413,16 @@ def build_setup():
             gap = (c["h"], a["l"])
 
     if not gap:
+
         active_setup = None
         state["setup"] = None
+
         return
 
-    entry = round((gap[0] + gap[1]) / 2, 2)
+    entry = round(
+        (gap[0] + gap[1]) / 2,
+        2
+    )
 
     volatility = atr(m5) or (gap[1] - gap[0])
 
@@ -364,7 +432,10 @@ def build_setup():
         else max(x["h"] for x in m15[-12:])
     )
 
-    buffer = max(volatility * 0.15, 0.15)
+    buffer = max(
+        volatility * 0.15,
+        0.15
+    )
 
     sl = (
         round(sweep_extreme - buffer, 2)
@@ -378,13 +449,15 @@ def build_setup():
         return
 
     tp1 = round(
-        entry + (1 if direction == "BUY" else -1)
+        entry
+        + (1 if direction == "BUY" else -1)
         * distance * 1.5,
         2
     )
 
     tp2 = round(
-        entry + (1 if direction == "BUY" else -1)
+        entry
+        + (1 if direction == "BUY" else -1)
         * distance * 2.5,
         2
     )
@@ -414,6 +487,7 @@ def build_setup():
 # =====================================================
 
 async def evaluate_tick():
+
     global active_setup, last_signal_id
 
     if not active_setup:
@@ -429,23 +503,345 @@ async def evaluate_tick():
     spread = state["spread"]
 
     if (
-        age is None or age > MAX_AGE
-        or spread is None or spread > MAX_SPREAD
+        age is None
+        or age > MAX_AGE
+        or spread is None
+        or spread > MAX_SPREAD
     ):
-        active_setup["status"] = "WAITING — FEED/SPREAD FILTER"
+
+        active_setup["status"] = (
+            "WAITING — FEED/SPREAD FILTER"
+        )
+
         return
 
     direction = active_setup["direction"]
 
-    price = ask if direction == "BUY" else bid
+    price = (
+        ask
+        if direction == "BUY"
+        else bid
+    )
 
     if (
-        direction == "BUY" and price <= active_setup["sl"]
+        direction == "BUY"
+        and price <= active_setup["sl"]
     ) or (
-        direction == "SELL" and price >= active_setup["sl"]
+        direction == "SELL"
+        and price >= active_setup["sl"]
     ):
+
         active_setup = None
         state["setup"] = None
+        state["status"] = "SCANNING"
+
+        return
+
+    reached = (
+        price <= active_setup["entry"]
+        if direction == "BUY"
+        else price >= active_setup["entry"]
+    )
+
+    if not reached:
+
+        active_setup["status"] = "WAITING FOR ENTRY"
+
+        return
+
+    signal_id = (
+        f"{direction}-{active_setup['created']}"
+    )
+
+    if signal_id == last_signal_id:
+        return
+
+    last_signal_id = signal_id
+
+    signal = {
+        **active_setup,
+        "status": "ENTRY_TRIGGERED",
+        "trigger_price": round(price, 2),
+        "triggered": utc_now(),
+        "signal_id": signal_id
+    }
+
+    state["signal"] = signal
+
+    active_setup = None
+    state["setup"] = None
+    state["status"] = "SIGNAL"
+
+    await notify(
+        f"KING OF GOLD — XAUUSD {direction}\n"
+        f"Entry: {signal['entry']}\n"
+        f"SL: {signal['sl']}\n"
+        f"TP1: {signal['tp1']}\n"
+        f"TP2: {signal['tp2']}\n"
+        f"Reference quote: {price}\n"
+        "Confirm against broker quote before execution."
+    )
+
+
+# =====================================================
+# LIVE WEBSOCKET FEED
+# =====================================================
+
+async def websocket_feed():
+
+    if (
+        not KEY
+        or KEY == "INSERT_YOUR_NEW_SIFTINGIO_KEY_HERE"
+    ):
+
+        state["status"] = "CONFIG REQUIRED"
+        state["last_error"] = "SiftingIO API key is missing"
+
+        await broadcast()
+
+        return
+
+    delay = 2
+
+    while True:
+
+        try:
+
+            async with websockets.connect(
+                WS_URL,
+                ping_interval=20,
+                ping_timeout=20,
+                close_timeout=5
+            ) as ws:
+
+                await ws.send(json.dumps({
+                    "op": "auth",
+                    "key": KEY
+                }))
+
+                ack = json.loads(
+                    await asyncio.wait_for(
+                        ws.recv(),
+                        timeout=8
+                    )
+                )
+
+                if ack.get("f") != "ack":
+
+                    raise RuntimeError(
+                        f"WebSocket authentication failed: {ack}"
+                    )
+
+                await ws.send(json.dumps({
+                    "op": "subscribe",
+                    "product": "com",
+                    "symbols": ["XAUUSD"]
+                }))
+
+                state["status"] = "LIVE"
+                state["last_error"] = None
+
+                delay = 2
+
+                async for raw in ws:
+
+                    msg = json.loads(raw)
+
+                    if (
+                        msg.get("f") == "tick"
+                        and msg.get("s") == "XAUUSD"
+                    ):
+
+                        state["bid"] = msg.get("b")
+                        state["ask"] = msg.get("a")
+
+                        bid = state["bid"]
+                        ask = state["ask"]
+
+                        state["last"] = (
+                            msg.get("p")
+                            or (
+                                (bid + ask) / 2
+                                if bid is not None
+                                and ask is not None
+                                else None
+                            )
+                        )
+
+                        state["spread"] = (
+                            round(ask - bid, 3)
+                            if ask is not None
+                            and bid is not None
+                            else None
+                        )
+
+                        state["quote_time"] = msg.get("t")
+
+                        state["quote_age"] = (
+                            max(
+                                0,
+                                time.time() - msg["t"] / 1000
+                            )
+                            if msg.get("t")
+                            else None
+                        )
+
+                        state["updated"] = utc_now()
+
+                        await evaluate_tick()
+                        await broadcast()
+
+                    elif msg.get("f") == "error":
+
+                        state["last_error"] = msg.get(
+                            "message",
+                            "WebSocket error"
+                        )
+
+        except Exception as e:
+
+            state["status"] = "RECONNECTING"
+            state["last_error"] = str(e)
+
+            await broadcast()
+
+            await asyncio.sleep(delay)
+
+            delay = min(
+                delay * 2,
+                60
+            )
+
+
+# =====================================================
+# CANDLE SCANNER
+# =====================================================
+
+async def candle_loop():
+
+    while True:
+
+        try:
+
+            await fetch_bars("1h")
+            await fetch_bars("15m")
+            await fetch_bars("5m")
+
+            build_setup()
+
+            await broadcast()
+
+        except Exception as e:
+
+            state["last_error"] = str(e)
+            state["status"] = "DATA ERROR"
+
+            await broadcast()
+
+        await asyncio.sleep(POLL)
+
+
+# =====================================================
+# STARTUP / SHUTDOWN
+# =====================================================
+
+@app.on_event("startup")
+async def startup():
+
+    app.state.tasks = [
+        asyncio.create_task(websocket_feed()),
+        asyncio.create_task(candle_loop())
+    ]
+
+
+@app.on_event("shutdown")
+async def shutdown():
+
+    for task in getattr(app.state, "tasks", []):
+        task.cancel()
+
+
+# =====================================================
+# HTTP ROUTES
+# =====================================================
+
+@app.get("/")
+async def home():
+
+    return FileResponse(
+        WEB / "index.html"
+    )
+
+
+@app.get("/api/state")
+async def api_state():
+
+    return state
+
+
+@app.get("/health")
+async def health():
+
+    return {
+        "ok": True,
+        "status": state["status"],
+        "key_configured": bool(
+            KEY
+            and KEY != "INSERT_YOUR_NEW_SIFTINGIO_KEY_HERE"
+        )
+    }
+
+
+@app.get("/api/candles")
+async def api_candles():
+
+    return {
+        "symbol": "XAUUSD",
+        "candles": candles
+    }
+
+
+# =====================================================
+# WEBSOCKET ROUTE
+# =====================================================
+
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket):
+
+    await ws.accept()
+
+    clients.add(ws)
+
+    await ws.send_text(
+        json.dumps({
+            "type": "state",
+            "data": state
+        })
+    )
+
+    try:
+
+        while True:
+            await ws.receive_text()
+
+    except WebSocketDisconnect:
+
+        clients.discard(ws)
+
+
+# =====================================================
+# STATIC FRONTEND FILES
+# =====================================================
+
+app.mount(
+    "/",
+    StaticFiles(
+        directory=WEB,
+        html=True
+    ),
+    name="web"
+)
+["setup"] = None
         state["status"] = "SCANNING"
         return
 
