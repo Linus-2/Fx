@@ -1,5 +1,4 @@
 
-
 import os
 import asyncio
 import json
@@ -10,14 +9,18 @@ from typing import Any
 
 import httpx
 import websockets
+
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+
 
 # =====================================================
 # KING OF GOLD — CONFIGURATION
 # =====================================================
 
+# Insert your rotated SiftingIO API key locally.
 KEY = "sft_vrEyngZNWASHSioRz8Lx0Cr_b4bCRrHjSo15amxb5_w"
 
 BASE = "https://api.sifting.io"
@@ -29,7 +32,24 @@ MAX_AGE = int(os.getenv("MAX_QUOTE_AGE_SECONDS", "30"))
 MAX_SPREAD = float(os.getenv("MAX_SPREAD", "1.00"))
 POLL = int(os.getenv("POLL_CANDLES_SECONDS", "30"))
 
-app = FastAPI(title="KING OF GOLD API", version="1.0.1")
+app = FastAPI(
+    title="KING OF GOLD API",
+    version="1.0.2"
+)
+
+# =====================================================
+# CORS — ALLOW GITHUB PAGES
+# =====================================================
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "https://linus-2.github.io"
+    ],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # Frontend files are in the repository root.
 WEB = Path(__file__).resolve().parent
@@ -53,10 +73,19 @@ state = {
     "risk_usd": RISK_USD
 }
 
-candles = {"1h": [], "15m": [], "5m": []}
+candles = {
+    "1h": [],
+    "15m": [],
+    "5m": []
+}
+
 active_setup = None
 last_signal_id = None
 
+
+# =====================================================
+# UTILITIES
+# =====================================================
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
@@ -64,7 +93,11 @@ def utc_now():
 
 async def broadcast():
     dead = []
-    payload = json.dumps({"type": "state", "data": state})
+
+    payload = json.dumps({
+        "type": "state",
+        "data": state
+    })
 
     for ws in list(clients):
         try:
@@ -87,12 +120,20 @@ async def notify(message: str):
         async with httpx.AsyncClient(timeout=10) as c:
             r = await c.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat, "text": message}
+                json={
+                    "chat_id": chat,
+                    "text": message
+                }
             )
             r.raise_for_status()
+
     except Exception as e:
         state["last_error"] = f"Telegram: {e}"
 
+
+# =====================================================
+# MARKET DATA
+# =====================================================
 
 def rows_from_payload(data: Any):
     if isinstance(data, list):
@@ -107,6 +148,7 @@ def rows_from_payload(data: Any):
 
             if isinstance(value, dict):
                 result = rows_from_payload(value)
+
                 if result:
                     return result
 
@@ -142,12 +184,13 @@ def normalize_bar(x):
             "c": float(pick("c", "close")),
             "v": float(pick("v", "volume") or 0)
         }
+
     except (TypeError, ValueError):
         return None
 
 
 async def get_json(path, params=None):
-    if not KEY or KEY == "PASTE_YOUR_NEW_SIFTINGIO_KEY_HERE":
+    if not KEY or KEY == "INSERT_YOUR_NEW_SIFTINGIO_KEY_HERE":
         raise RuntimeError("SIFTINGIO API key is not configured")
 
     async with httpx.AsyncClient(timeout=15) as c:
@@ -159,6 +202,7 @@ async def get_json(path, params=None):
                 "Accept-Encoding": "gzip"
             }
         )
+
         response.raise_for_status()
         return response.json()
 
@@ -166,7 +210,10 @@ async def get_json(path, params=None):
 async def fetch_bars(interval):
     data = await get_json(
         "/v1/hist/commodities/XAUUSD/bars",
-        {"interval": interval, "limit": 200}
+        {
+            "interval": interval,
+            "limit": 200
+        }
     )
 
     parsed = [
@@ -187,8 +234,13 @@ async def fetch_bars(interval):
         )
 
     candles[interval] = parsed
+
     return parsed
 
+
+# =====================================================
+# TECHNICAL INDICATORS
+# =====================================================
 
 def ema(values, period):
     if len(values) < period:
@@ -221,6 +273,10 @@ def atr(bars, period=14):
 
     return sum(ranges[-period:]) / period
 
+
+# =====================================================
+# SNIPER SETUP ENGINE
+# =====================================================
 
 def build_setup():
     global active_setup
@@ -323,12 +379,14 @@ def build_setup():
 
     tp1 = round(
         entry + (1 if direction == "BUY" else -1)
-        * distance * 1.5, 2
+        * distance * 1.5,
+        2
     )
 
     tp2 = round(
         entry + (1 if direction == "BUY" else -1)
-        * distance * 2.5, 2
+        * distance * 2.5,
+        2
     )
 
     active_setup = {
@@ -342,11 +400,18 @@ def build_setup():
         "rr2": 2.5,
         "created": utc_now(),
         "status": "WAITING",
-        "gap": [round(gap[0], 2), round(gap[1], 2)]
+        "gap": [
+            round(gap[0], 2),
+            round(gap[1], 2)
+        ]
     }
 
     state["setup"] = active_setup
 
+
+# =====================================================
+# ENTRY MONITOR
+# =====================================================
 
 async def evaluate_tick():
     global active_setup, last_signal_id
@@ -371,6 +436,7 @@ async def evaluate_tick():
         return
 
     direction = active_setup["direction"]
+
     price = ask if direction == "BUY" else bid
 
     if (
@@ -409,6 +475,7 @@ async def evaluate_tick():
     }
 
     state["signal"] = signal
+
     active_setup = None
     state["setup"] = None
     state["status"] = "SIGNAL"
@@ -424,8 +491,12 @@ async def evaluate_tick():
     )
 
 
+# =====================================================
+# LIVE WEBSOCKET FEED
+# =====================================================
+
 async def websocket_feed():
-    if not KEY or KEY == "PASTE_YOUR_NEW_SIFTINGIO_KEY_HERE":
+    if not KEY or KEY == "INSERT_YOUR_NEW_SIFTINGIO_KEY_HERE":
         state["status"] = "CONFIG REQUIRED"
         state["last_error"] = "SiftingIO API key is missing"
         await broadcast()
@@ -448,7 +519,10 @@ async def websocket_feed():
                 }))
 
                 ack = json.loads(
-                    await asyncio.wait_for(ws.recv(), timeout=8)
+                    await asyncio.wait_for(
+                        ws.recv(),
+                        timeout=8
+                    )
                 )
 
                 if ack.get("f") != "ack":
@@ -464,6 +538,7 @@ async def websocket_feed():
 
                 state["status"] = "LIVE"
                 state["last_error"] = None
+
                 delay = 2
 
                 async for raw in ws:
@@ -481,7 +556,11 @@ async def websocket_feed():
 
                         state["last"] = (
                             msg.get("p")
-                            or ((bid + ask) / 2 if bid is not None and ask is not None else None)
+                            or (
+                                (bid + ask) / 2
+                                if bid is not None and ask is not None
+                                else None
+                            )
                         )
 
                         state["spread"] = (
@@ -493,7 +572,10 @@ async def websocket_feed():
                         state["quote_time"] = msg.get("t")
 
                         state["quote_age"] = (
-                            max(0, time.time() - msg["t"] / 1000)
+                            max(
+                                0,
+                                time.time() - msg["t"] / 1000
+                            )
                             if msg.get("t")
                             else None
                         )
@@ -505,17 +587,24 @@ async def websocket_feed():
 
                     elif msg.get("f") == "error":
                         state["last_error"] = msg.get(
-                            "message", "WebSocket error"
+                            "message",
+                            "WebSocket error"
                         )
 
         except Exception as e:
             state["status"] = "RECONNECTING"
             state["last_error"] = str(e)
+
             await broadcast()
 
             await asyncio.sleep(delay)
+
             delay = min(delay * 2, 60)
 
+
+# =====================================================
+# CANDLE SCANNER
+# =====================================================
 
 async def candle_loop():
     while True:
@@ -525,15 +614,21 @@ async def candle_loop():
             await fetch_bars("5m")
 
             build_setup()
+
             await broadcast()
 
         except Exception as e:
             state["last_error"] = str(e)
             state["status"] = "DATA ERROR"
+
             await broadcast()
 
         await asyncio.sleep(POLL)
 
+
+# =====================================================
+# STARTUP / SHUTDOWN
+# =====================================================
 
 @app.on_event("startup")
 async def startup():
@@ -548,6 +643,10 @@ async def shutdown():
     for task in getattr(app.state, "tasks", []):
         task.cancel()
 
+
+# =====================================================
+# HTTP ROUTES
+# =====================================================
 
 @app.get("/")
 async def home():
@@ -565,26 +664,42 @@ async def health():
         "ok": True,
         "status": state["status"],
         "key_configured": bool(
-            KEY and KEY != "PASTE_YOUR_NEW_SIFTINGIO_KEY_HERE"
+            KEY and KEY != "INSERT_YOUR_NEW_SIFTINGIO_KEY_HERE"
         )
     }
 
 
+# =====================================================
+# WEBSOCKET ROUTE
+# =====================================================
+
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
     await ws.accept()
+
     clients.add(ws)
 
     await ws.send_text(
-        json.dumps({"type": "state", "data": state})
+        json.dumps({
+            "type": "state",
+            "data": state
+        })
     )
 
     try:
         while True:
             await ws.receive_text()
+
     except WebSocketDisconnect:
         clients.discard(ws)
 
 
-# Serve root-level frontend assets.
-app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
+# =====================================================
+# STATIC FRONTEND FILES
+# =====================================================
+
+app.mount(
+    "/",
+    StaticFiles(directory=WEB, html=True),
+    name="web"
+)
