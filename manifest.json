@@ -1,0 +1,10 @@
+{
+  "name": "KING OF GOLD",
+  "short_name": "King of Gold",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1118",
+  "theme_color": "#101820",
+  "description": "Live XAU/USD sniper signal desk",
+  "icons": []
+}
