@@ -1,3 +1,4 @@
+
 import asyncio
 import json
 import logging
@@ -12,18 +13,23 @@ import websockets
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-# =====================================================
-# KING OF GOLD — XAU/USD SNIPER ENGINE
-# =====================================================
+# =========================================================
+# KING OF GOLD — XAU/USD SIGNAL DESK
+# =========================================================
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("king_of_gold")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+log = logging.getLogger("king-of-gold")
 
-# Configure this in Render Environment Variables.
+# ---------------------------------------------------------
+# CONFIGURATION
+# ---------------------------------------------------------
+
+# Put your current SiftingIO key between the quotation marks.
+# Do not publish a real API key in a public GitHub repository.
 API_KEY = "Sft_vrEyngZNWASHSioRz8Lx0Cr_b4bCRrHjSo15amxb5_w".strip()
-
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 API_BASE = "https://api.sifting.io"
 WS_URL = "wss://stream.sifting.io/ws/v1"
@@ -31,58 +37,61 @@ WS_URL = "wss://stream.sifting.io/ws/v1"
 SYMBOL = "XAUUSD"
 PRODUCT = "com"
 
+EQUITY_USD = 50.0
+RISK_PERCENT = 1.0
+MIN_RR = 1.5
+
 POLL_SECONDS = 30
-MAX_AGE = 30
+MAX_QUOTE_AGE = 15
 MAX_SPREAD = 1.00
-ALERT_COOLDOWN = 900
 
-BASE_EQUITY = 50.0
-RISK_PERCENT = 0.01
-TP1_R = 1.5
-TP2_R = 2.5
+# Optional Telegram notifications.
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-ALLOWED_ORIGINS = [
-    x.strip()
-    for x in os.getenv(
-        "ALLOWED_ORIGINS",
-        "https://linus-2.github.io"
-    ).split(",")
-    if x.strip()
-]
+# ---------------------------------------------------------
+# STATE
+# ---------------------------------------------------------
+
+clients: set[WebSocket] = set()
 
 state: dict[str, Any] = {
+    "ok": True,
     "status": "STARTING",
-    "symbol": "XAU/USD",
+    "symbol": SYMBOL,
     "bid": None,
     "ask": None,
     "last": None,
     "spread": None,
     "quote_time": None,
     "quote_age": None,
-    "updated": None,
-    "ws_connected": False,
-    "last_error": None,
     "bias": "UNKNOWN",
     "setup": None,
     "signal": None,
-    "candles": {},
-    "risk_usd": round(BASE_EQUITY * RISK_PERCENT, 2),
+    "last_error": None,
+    "updated": None,
+    "risk_usd": round(EQUITY_USD * RISK_PERCENT / 100, 2),
+    "equity_usd": EQUITY_USD,
+    "risk_percent": RISK_PERCENT,
 }
 
 candles: dict[str, list[dict[str, float]]] = {
-    "1h": [],
-    "15m": [],
     "5m": [],
+    "15m": [],
+    "1h": [],
 }
 
-active_setup: dict[str, Any] | None = None
-last_signal_id: str | None = None
-last_alert_time = 0.0
-clients: set[WebSocket] = set()
+last_signal_key: str | None = None
+http_client: httpx.AsyncClient | None = None
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def set_error(message: str | None) -> None:
+    state["last_error"] = message
+    state["updated"] = utc_now()
 
 
 def number(value: Any) -> float | None:
@@ -94,286 +103,6 @@ def number(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
 
-
-# =====================================================
-# CANDLE DATA
-# =====================================================
-
-def extract_rows(data: Any) -> list:
-    if isinstance(data, list):
-        return data
-
-    if isinstance(data, dict):
-        for key in ("candles", "bars", "data", "results", "items"):
-            value = data.get(key)
-            if isinstance(value, list):
-                return value
-
-    raise ValueError("Unrecognized candle response format")
-
-
-def normalize_candle(row: Any) -> dict[str, float] | None:
-    if isinstance(row, dict):
-        o = number(row.get("open", row.get("o")))
-        h = number(row.get("high", row.get("h")))
-        l = number(row.get("low", row.get("l")))
-        c = number(row.get("close", row.get("c")))
-
-        timestamp = number(
-            row.get("timestamp", row.get("time", row.get("t", 0)))
-        )
-
-    elif isinstance(row, (list, tuple)) and len(row) >= 5:
-        timestamp = number(row[0])
-        o = number(row[1])
-        h = number(row[2])
-        l = number(row[3])
-        c = number(row[4])
-
-    else:
-        return None
-
-    if None in (o, h, l, c):
-        return None
-
-    return {
-        "time": timestamp or 0,
-        "open": o,
-        "high": h,
-        "low": l,
-        "close": c,
-    }
-
-
-async def fetch_bars(interval: str) -> list[dict[str, float]]:
-    if not API_KEY:
-        raise RuntimeError("SIFTING_API_KEY is not configured")
-
-    url = (
-        f"{API_BASE}/v1/hist/commodities/"
-        f"{SYMBOL}/bars"
-    )
-
-    headers = {"X-API-Key": API_KEY}
-    params = {"interval": interval, "limit": 200}
-
-    async with httpx.AsyncClient(timeout=15) as client:
-        response = await client.get(
-            url,
-            headers=headers,
-            params=params,
-        )
-        response.raise_for_status()
-        payload = response.json()
-
-    rows = extract_rows(payload)
-    result = []
-
-    for row in rows:
-        candle = normalize_candle(row)
-        if candle:
-            result.append(candle)
-
-    if len(result) < 55:
-        raise ValueError(
-            f"Not enough {interval} candles: received {len(result)}"
-        )
-
-    candles[interval] = result
-    state["candles"][interval] = result[-60:]
-
-    return result
-
-
-# =====================================================
-# MARKET STRUCTURE
-# =====================================================
-
-def ema(values: list[float], period: int) -> float:
-    multiplier = 2 / (period + 1)
-    result = values[0]
-
-    for value in values[1:]:
-        result = (value * multiplier) + (
-            result * (1 - multiplier)
-        )
-
-    return result
-
-
-def determine_h1_bias(
-    data: list[dict[str, float]]
-) -> str:
-    closes = [x["close"] for x in data]
-
-    fast = ema(closes[-60:], 20)
-    slow = ema(closes[-60:], 50)
-    latest = closes[-1]
-
-    if fast > slow and latest > fast:
-        return "BULLISH"
-
-    if fast < slow and latest < fast:
-        return "BEARISH"
-
-    return "NEUTRAL"
-
-
-def detect_m15_sweep(
-    data: list[dict[str, float]]
-) -> dict[str, Any] | None:
-    if len(data) < 15:
-        return None
-
-    previous = data[-13:-1]
-    current = data[-1]
-
-    previous_low = min(x["low"] for x in previous)
-    previous_high = max(x["high"] for x in previous)
-
-    if (
-        current["low"] < previous_low
-        and current["close"] > previous_low
-    ):
-        return {
-            "direction": "BUY",
-            "extreme": current["low"],
-        }
-
-    if (
-        current["high"] > previous_high
-        and current["close"] < previous_high
-    ):
-        return {
-            "direction": "SELL",
-            "extreme": current["high"],
-        }
-
-    return None
-
-
-def detect_m5_fvg(
-    data: list[dict[str, float]],
-    direction: str,
-) -> tuple[float, float] | None:
-    if len(data) < 3:
-        return None
-
-    first = data[-3]
-    latest = data[-1]
-
-    if direction == "BUY":
-        if latest["low"] > first["high"]:
-            return first["high"], latest["low"]
-
-    if direction == "SELL":
-        if latest["high"] < first["low"]:
-            return latest["high"], first["low"]
-
-    return None
-
-
-# =====================================================
-# SNIPER SETUP BUILDER
-# =====================================================
-
-def build_setup() -> None:
-    global active_setup
-
-    h1 = candles["1h"]
-    m15 = candles["15m"]
-    m5 = candles["5m"]
-
-    if not h1 or not m15 or not m5:
-        return
-
-    bias = determine_h1_bias(h1)
-    state["bias"] = bias
-
-    if bias not in ("BULLISH", "BEARISH"):
-        return
-
-    sweep = detect_m15_sweep(m15)
-
-    if not sweep:
-        return
-
-    direction = sweep["direction"]
-
-    if direction == "BUY" and bias != "BULLISH":
-        return
-
-    if direction == "SELL" and bias != "BEARISH":
-        return
-
-    gap = detect_m5_fvg(m5, direction)
-
-    if not gap:
-        return
-
-    gap_low, gap_high = gap
-    entry = (gap_low + gap_high) / 2
-
-    if direction == "BUY":
-        stop_loss = sweep["extreme"] - 0.10
-        risk_distance = entry - stop_loss
-    else:
-        stop_loss = sweep["extreme"] + 0.10
-        risk_distance = stop_loss - entry
-
-    if risk_distance <= 0:
-        return
-
-    if risk_distance < 0.30 or risk_distance > 30:
-        return
-
-    if direction == "BUY":
-        tp1 = entry + risk_distance * TP1_R
-        tp2 = entry + risk_distance * TP2_R
-    else:
-        tp1 = entry - risk_distance * TP1_R
-        tp2 = entry - risk_distance * TP2_R
-
-    setup = {
-        "symbol": "XAU/USD",
-        "direction": direction,
-        "entry": round(entry, 2),
-        "sl": round(stop_loss, 2),
-        "tp1": round(tp1, 2),
-        "tp2": round(tp2, 2),
-        "rr1": TP1_R,
-        "rr2": TP2_R,
-        "risk_usd": round(BASE_EQUITY * RISK_PERCENT, 2),
-        "created": utc_now(),
-        "status": "WAITING FOR ENTRY",
-        "gap": [
-            round(gap_low, 2),
-            round(gap_high, 2),
-        ],
-        "h1_bias": bias,
-        "setup_type": "H1 + M15 SWEEP + M5 FVG",
-    }
-
-    if active_setup:
-        return
-
-    active_setup = setup
-    state["setup"] = setup
-    state["status"] = "WAITING FOR ENTRY"
-
-    logger.info(
-        "New %s setup: entry=%s SL=%s TP1=%s TP2=%s",
-        direction,
-        setup["entry"],
-        setup["sl"],
-        setup["tp1"],
-        setup["tp2"],
-    )
-
-
-# =====================================================
-# WEBSOCKET CLIENT BROADCAST
-# =====================================================
 
 async def broadcast() -> None:
     if not clients:
@@ -396,19 +125,12 @@ async def broadcast() -> None:
         clients.discard(client)
 
 
-# =====================================================
-# TELEGRAM ALERTS
-# =====================================================
+# ---------------------------------------------------------
+# TELEGRAM
+# ---------------------------------------------------------
 
-async def notify(message: str) -> None:
-    global last_alert_time
-
+async def telegram_alert(message: str) -> None:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return
-
-    now = time.time()
-
-    if now - last_alert_time < ALERT_COOLDOWN:
         return
 
     url = (
@@ -416,329 +138,598 @@ async def notify(message: str) -> None:
         f"bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     )
 
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": message,
-    }
-
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.post(url, json=payload)
-            response.raise_for_status()
+            await client.post(
+                url,
+                json={
+                    "chat_id": TELEGRAM_CHAT_ID,
+                    "text": message,
+                },
+            )
+    except Exception as exc:
+        log.warning("Telegram notification failed: %s", exc)
 
-        last_alert_time = now
 
-    except httpx.HTTPError as exc:
-        logger.warning("Telegram alert failed: %s", exc)
+# ---------------------------------------------------------
+# MARKET DATA REST
+# ---------------------------------------------------------
+
+async def fetch_candles(interval: str) -> list[dict[str, float]]:
+    if not API_KEY:
+        raise RuntimeError("SiftingIO API key is missing")
+
+    url = (
+        f"{API_BASE}/v1/hist/commodities/"
+        f"{SYMBOL}/bars"
+    )
+
+    headers = {
+        "Authorization": f"Bearer {API_KEY}",
+        "X-API-Key": API_KEY,
+        "Accept": "application/json",
+    }
+
+    params = {
+        "interval": interval,
+        "limit": 200,
+    }
+
+    if http_client is None:
+        raise RuntimeError("HTTP client is not initialized")
+
+    response = await http_client.get(
+        url,
+        headers=headers,
+        params=params,
+    )
+
+    response.raise_for_status()
+    payload = response.json()
+
+    rows = payload
+
+    if isinstance(payload, dict):
+        rows = (
+            payload.get("data")
+            or payload.get("bars")
+            or payload.get("results")
+            or payload.get("candles")
+            or []
+        )
+
+    if not isinstance(rows, list):
+        raise RuntimeError(
+            f"Unexpected candle response for {interval}"
+        )
+
+    result = []
+
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+
+        high = number(item.get("high", item.get("h")))
+        low = number(item.get("low", item.get("l")))
+        open_price = number(item.get("open", item.get("o")))
+        close = number(item.get("close", item.get("c")))
+
+        if None in (high, low, open_price, close):
+            continue
+
+        result.append({
+            "open": open_price,
+            "high": high,
+            "low": low,
+            "close": close,
+        })
+
+    return result
 
 
-# =====================================================
-# ENTRY MONITOR
-# =====================================================
+async def candle_loop() -> None:
+    while True:
+        try:
+            if not API_KEY:
+                state["status"] = "CONFIG REQUIRED"
+                set_error("SiftingIO API key is missing")
+                await broadcast()
+                await asyncio.sleep(POLL_SECONDS)
+                continue
 
-async def evaluate_tick() -> None:
-    global active_setup, last_signal_id
+            candles["5m"] = await fetch_candles("5m")
+            candles["15m"] = await fetch_candles("15m")
+            candles["1h"] = await fetch_candles("1h")
 
-    if not active_setup:
+            evaluate_market()
+
+            if state["bid"] is not None:
+                monitor_entry()
+
+            set_error(None)
+
+        except httpx.HTTPStatusError as exc:
+            body = exc.response.text[:500]
+            set_error(
+                f"Market data HTTP {exc.response.status_code}: {body}"
+            )
+            log.exception("Candle request failed")
+
+        except Exception as exc:
+            set_error(str(exc))
+            log.exception("Candle processing failed")
+
+        await broadcast()
+        await asyncio.sleep(POLL_SECONDS)
+
+
+# ---------------------------------------------------------
+# INDICATORS
+# ---------------------------------------------------------
+
+def ema(values: list[float], period: int) -> float | None:
+    if len(values) < period:
+        return None
+
+    multiplier = 2 / (period + 1)
+    result = sum(values[:period]) / period
+
+    for value in values[period:]:
+        result = (
+            value * multiplier
+            + result * (1 - multiplier)
+        )
+
+    return result
+
+
+def market_bias() -> str:
+    closes = [c["close"] for c in candles["1h"]]
+
+    if len(closes) < 60:
+        return "UNKNOWN"
+
+    fast = ema(closes, 20)
+    slow = ema(closes, 50)
+
+    if fast is None or slow is None:
+        return "UNKNOWN"
+
+    if fast > slow:
+        return "BULLISH"
+
+    if fast < slow:
+        return "BEARISH"
+
+    return "NEUTRAL"
+
+
+# ---------------------------------------------------------
+# MARKET STRUCTURE
+# ---------------------------------------------------------
+
+def liquidity_sweep(
+    direction: str,
+) -> tuple[bool, float | None]:
+    data = candles["15m"]
+
+    if len(data) < 10:
+        return False, None
+
+    previous = data[-7:-1]
+    latest = data[-1]
+
+    if direction == "BUY":
+        liquidity = min(x["low"] for x in previous)
+
+        swept = (
+            latest["low"] < liquidity
+            and latest["close"] > liquidity
+        )
+
+        return swept, liquidity
+
+    liquidity = max(x["high"] for x in previous)
+
+    swept = (
+        latest["high"] > liquidity
+        and latest["close"] < liquidity
+    )
+
+    return swept, liquidity
+
+
+def find_fvg(
+    direction: str,
+) -> tuple[float, float] | None:
+    data = candles["5m"]
+
+    if len(data) < 5:
+        return None
+
+    # Search recent three-candle structures.
+    for index in range(len(data) - 1, 1, -1):
+        first = data[index - 2]
+        third = data[index]
+
+        if direction == "BUY":
+            if third["low"] > first["high"]:
+                return first["high"], third["low"]
+
+        else:
+            if third["high"] < first["low"]:
+                return third["high"], first["low"]
+
+    return None
+
+
+# ---------------------------------------------------------
+# SETUP BUILDER
+# ---------------------------------------------------------
+
+def build_setup() -> dict[str, Any] | None:
+    global last_signal_key
+
+    bias = market_bias()
+    state["bias"] = bias
+
+    if bias not in ("BULLISH", "BEARISH"):
+        return None
+
+    direction = "BUY" if bias == "BULLISH" else "SELL"
+
+    swept, liquidity = liquidity_sweep(direction)
+
+    if not swept or liquidity is None:
+        return None
+
+    fvg = find_fvg(direction)
+
+    if fvg is None:
+        return None
+
+    zone_low, zone_high = sorted(fvg)
+    entry = (zone_low + zone_high) / 2
+
+    data = candles["5m"][-20:]
+
+    if not data:
+        return None
+
+    if direction == "BUY":
+        sl = min(
+            liquidity,
+            min(c["low"] for c in data),
+        ) - 0.20
+
+        risk = entry - sl
+
+        if risk <= 0:
+            return None
+
+        tp1 = entry + risk * 1.5
+        tp2 = entry + risk * 2.5
+
+    else:
+        sl = max(
+            liquidity,
+            max(c["high"] for c in data),
+        ) + 0.20
+
+        risk = sl - entry
+
+        if risk <= 0:
+            return None
+
+        tp1 = entry - risk * 1.5
+        tp2 = entry - risk * 2.5
+
+    rr1 = abs(tp1 - entry) / risk
+    rr2 = abs(tp2 - entry) / risk
+
+    if rr1 < MIN_RR:
+        return None
+
+    setup_key = (
+        f"{direction}:"
+        f"{round(entry, 2)}:"
+        f"{round(sl, 2)}"
+    )
+
+    if setup_key == last_signal_key:
+        return None
+
+    return {
+        "direction": direction,
+        "entry": round(entry, 2),
+        "sl": round(sl, 2),
+        "tp1": round(tp1, 2),
+        "tp2": round(tp2, 2),
+        "rr1": round(rr1, 2),
+        "rr2": round(rr2, 2),
+        "status": "WAITING FOR ENTRY",
+        "created": utc_now(),
+        "setup_key": setup_key,
+    }
+
+
+def evaluate_market() -> None:
+    existing = state.get("setup")
+
+    # Do not replace a valid waiting setup on every polling cycle.
+    if existing:
         return
 
-    bid = number(state["bid"])
-    ask = number(state["ask"])
+    setup = build_setup()
+
+    if setup:
+        state["setup"] = setup
+        state["status"] = "WAITING FOR SNIPER ENTRY"
+        log.info(
+            "New %s setup at %.2f",
+            setup["direction"],
+            setup["entry"],
+        )
+    else:
+        state["status"] = "SCANNING"
+
+
+# ---------------------------------------------------------
+# ENTRY MONITOR
+# ---------------------------------------------------------
+
+def monitor_entry() -> None:
+    global last_signal_key
+
+    setup = state.get("setup")
+
+    if not setup:
+        return
+
+    bid = number(state.get("bid"))
+    ask = number(state.get("ask"))
 
     if bid is None or ask is None:
         return
 
-    age = number(state["quote_age"])
-    spread = number(state["spread"])
+    if setup["direction"] == "BUY":
+        if bid <= setup["sl"]:
+            state["setup"] = None
+            state["status"] = "SETUP INVALIDATED"
+            return
 
-    if (
-        age is None
-        or age > MAX_AGE
-        or spread is None
-        or spread > MAX_SPREAD
-    ):
-        active_setup["status"] = "WAITING — FEED/SPREAD FILTER"
-        state["status"] = "WAITING"
-        return
+        reached = ask <= setup["entry"]
 
-    direction = active_setup["direction"]
+    else:
+        if ask >= setup["sl"]:
+            state["setup"] = None
+            state["status"] = "SETUP INVALIDATED"
+            return
 
-    if direction == "BUY" and bid <= active_setup["sl"]:
-        active_setup = None
-        state["setup"] = None
-        state["status"] = "SCANNING"
-        logger.info("BUY setup invalidated")
-        return
-
-    if direction == "SELL" and ask >= active_setup["sl"]:
-        active_setup = None
-        state["setup"] = None
-        state["status"] = "SCANNING"
-        logger.info("SELL setup invalidated")
-        return
-
-    entry_price = ask if direction == "BUY" else bid
-
-    reached = (
-        entry_price <= active_setup["entry"]
-        if direction == "BUY"
-        else entry_price >= active_setup["entry"]
-    )
+        reached = bid >= setup["entry"]
 
     if not reached:
-        active_setup["status"] = "WAITING FOR ENTRY"
-        state["status"] = "WAITING FOR ENTRY"
+        state["status"] = "WAITING FOR SNIPER ENTRY"
         return
 
-    signal_id = f"{direction}-{active_setup['created']}"
+    # Reject a stale quote or excessive spread.
+    quote_age = state.get("quote_age")
+    spread = state.get("spread")
 
-    if signal_id == last_signal_id:
+    if quote_age is None or quote_age > MAX_QUOTE_AGE:
+        state["status"] = "WAITING — STALE QUOTE"
         return
 
-    last_signal_id = signal_id
+    if spread is None or spread > MAX_SPREAD:
+        state["status"] = "WAITING — SPREAD TOO HIGH"
+        return
 
     signal = {
-        **active_setup,
-        "status": "ENTRY_TRIGGERED",
-        "trigger_price": round(entry_price, 2),
+        "direction": setup["direction"],
+        "entry": setup["entry"],
+        "sl": setup["sl"],
+        "tp1": setup["tp1"],
+        "tp2": setup["tp2"],
         "triggered": utc_now(),
-        "signal_id": signal_id,
+        "status": "TRIGGERED",
     }
 
     state["signal"] = signal
+    last_signal_key = setup.get("setup_key")
     state["setup"] = None
-    state["status"] = "SIGNAL"
-
-    active_setup = None
+    state["status"] = "SIGNAL TRIGGERED"
 
     message = (
-        f"KING OF GOLD — XAUUSD {direction}\n"
-        f"Entry: {signal['entry']}\n"
-        f"Trigger: {signal['trigger_price']}\n"
-        f"SL: {signal['sl']}\n"
+        "KING OF GOLD — XAU/USD\n"
+        f"{signal['direction']}\n"
+        f"ENTRY: {signal['entry']}\n"
+        f"STOP LOSS: {signal['sl']}\n"
         f"TP1: {signal['tp1']}\n"
         f"TP2: {signal['tp2']}\n"
-        "Confirm against your broker quote before execution."
+        "Signal only — verify broker pricing."
     )
 
-    await notify(message)
-    await broadcast()
+    asyncio.create_task(telegram_alert(message))
 
 
-# =====================================================
-# LIVE QUOTE WEBSOCKET
-# =====================================================
+# ---------------------------------------------------------
+# WEBSOCKET MARKET FEED
+# ---------------------------------------------------------
 
 async def websocket_feed() -> None:
-    if not API_KEY:
-        state["status"] = "CONFIG REQUIRED"
-        state["last_error"] = "SIFTING_API_KEY is missing"
-        return
-
-    delay = 2
-
     while True:
+        if not API_KEY:
+            await asyncio.sleep(5)
+            continue
+
         try:
+            log.info("Connecting to SiftingIO market feed")
+
             async with websockets.connect(
                 WS_URL,
                 ping_interval=20,
                 ping_timeout=20,
-                close_timeout=5,
+                close_timeout=10,
             ) as ws:
+
+                state["status"] = "AUTHENTICATING"
+                set_error(None)
+                await broadcast()
 
                 await ws.send(json.dumps({
                     "op": "auth",
                     "key": API_KEY,
                 }))
 
-                raw_ack = await asyncio.wait_for(
-                    ws.recv(),
-                    timeout=10,
-                )
-
-                ack = json.loads(raw_ack)
-
-                if ack.get("f") != "ack":
-                    raise RuntimeError(
-                        f"WebSocket authentication failed: {ack}"
-                    )
-
-                await ws.send(json.dumps({
-                    "op": "subscribe",
-                    "product": PRODUCT,
-                    "symbols": [SYMBOL],
-                }))
-
-                state["ws_connected"] = True
-                state["status"] = "LIVE"
-                state["last_error"] = None
-
-                delay = 2
-                await broadcast()
+                authenticated = False
 
                 async for raw in ws:
                     message = json.loads(raw)
 
-                    if (
-                        message.get("f") == "tick"
-                        and message.get("s") == SYMBOL
-                    ):
-                        bid = number(message.get("b"))
-                        ask = number(message.get("a"))
+                    if not isinstance(message, dict):
+                        continue
 
-                        state["bid"] = bid
-                        state["ask"] = ask
+                    if message.get("f") == "ack":
+                        if not authenticated:
+                            authenticated = True
 
-                        state["last"] = (
-                            number(message.get("p"))
-                            or (
-                                (bid + ask) / 2
-                                if bid is not None and ask is not None
-                                else None
-                            )
+                            await ws.send(json.dumps({
+                                "op": "subscribe",
+                                "product": PRODUCT,
+                                "symbols": [SYMBOL],
+                            }))
+
+                            state["status"] = "LIVE FEED CONNECTED"
+                            await broadcast()
+
+                        continue
+
+                    # Provider error messages are surfaced clearly.
+                    if message.get("error"):
+                        raise RuntimeError(
+                            f"SiftingIO feed error: {message['error']}"
                         )
 
-                        state["spread"] = (
-                            round(ask - bid, 3)
-                            if bid is not None and ask is not None
-                            else None
-                        )
+                    if message.get("s") not in (SYMBOL, None):
+                        continue
 
-                        timestamp = number(message.get("t"))
+                    bid = number(message.get("b"))
+                    ask = number(message.get("a"))
+                    last = number(message.get("p"))
+
+                    if bid is None or ask is None:
+                        continue
+
+                    if bid <= 0 or ask <= 0 or ask < bid:
+                        continue
+
+                    state["bid"] = bid
+                    state["ask"] = ask
+                    state["last"] = last or (bid + ask) / 2
+                    state["spread"] = round(ask - bid, 4)
+
+                    timestamp = number(message.get("t"))
+
+                    if timestamp:
+                        # Support milliseconds or seconds.
+                        if timestamp > 10_000_000_000:
+                            timestamp /= 1000
                         state["quote_time"] = timestamp
-
-                        if timestamp:
-                            state["quote_age"] = max(
-                                0,
-                                time.time() - timestamp / 1000,
-                            )
-                        else:
-                            state["quote_age"] = None
-
-                        state["updated"] = utc_now()
-
-                        await evaluate_tick()
-                        await broadcast()
-
-                    elif message.get("f") == "error":
-                        state["last_error"] = message.get(
-                            "message",
-                            "Provider WebSocket error",
+                        state["quote_age"] = max(
+                            0,
+                            time.time() - timestamp,
                         )
+                    else:
+                        state["quote_time"] = time.time()
+                        state["quote_age"] = 0
 
-        except asyncio.CancelledError:
-            raise
+                    if state.get("setup"):
+                        monitor_entry()
 
-        except Exception as exc:
-            state["ws_connected"] = False
-            state["status"] = "RECONNECTING"
-            state["last_error"] = str(exc)
+                    if state["status"] not in (
+                        "SIGNAL TRIGGERED",
+                        "SETUP INVALIDATED",
+                    ):
+                        if state["setup"]:
+                            state["status"] = "WAITING FOR SNIPER ENTRY"
+                        else:
+                            state["status"] = "LIVE — SCANNING"
 
-            logger.warning("WebSocket disconnected: %s", exc)
-            await broadcast()
-
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 60)
-
-
-# =====================================================
-# CANDLE SCANNER
-# =====================================================
-
-async def candle_loop() -> None:
-    if not API_KEY:
-        return
-
-    while True:
-        try:
-            await fetch_bars("1h")
-            await fetch_bars("15m")
-            await fetch_bars("5m")
-
-            if not active_setup:
-                build_setup()
-
-            if not state["ws_connected"]:
-                state["status"] = "SCANNING — WAITING FOR FEED"
-
-            await broadcast()
-
-        except asyncio.CancelledError:
-            raise
+                    state["updated"] = utc_now()
+                    await broadcast()
 
         except Exception as exc:
-            state["last_error"] = str(exc)
-            state["status"] = "DATA ERROR"
-
-            logger.exception("Candle scanner failed")
+            log.exception("SiftingIO WebSocket disconnected")
+            state["status"] = "FEED DISCONNECTED"
+            set_error(str(exc))
             await broadcast()
-
-        await asyncio.sleep(POLL_SECONDS)
-
-
-# =====================================================
-# REST QUOTE
-# =====================================================
-
-async def fetch_rest_quote() -> dict[str, Any]:
-    if not API_KEY:
-        raise RuntimeError("SIFTING_API_KEY is missing")
-
-    url = f"{API_BASE}/v1/last/quote/{PRODUCT}/{SYMBOL}"
-
-    async with httpx.AsyncClient(timeout=15) as client:
-        response = await client.get(
-            url,
-            headers={"X-API-Key": API_KEY},
-        )
-        response.raise_for_status()
-        return response.json()
+            await asyncio.sleep(5)
 
 
-# =====================================================
-# APPLICATION LIFESPAN
-# =====================================================
+# ---------------------------------------------------------
+# FASTAPI LIFESPAN
+# ---------------------------------------------------------
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global http_client
+
+    http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(20),
+    )
+
     tasks = [
         asyncio.create_task(websocket_feed()),
         asyncio.create_task(candle_loop()),
     ]
 
-    app.state.tasks = tasks
+    log.info("KING OF GOLD backend started")
 
-    yield
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
 
-    for task in tasks:
-        task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
-    await asyncio.gather(*tasks, return_exceptions=True)
+        if http_client:
+            await http_client.aclose()
 
+
+# ---------------------------------------------------------
+# APPLICATION
+# ---------------------------------------------------------
 
 app = FastAPI(
     title="KING OF GOLD",
-    description="XAU/USD sniper signal monitoring desk",
+    description="XAU/USD market monitoring and signal dashboard",
+    version="1.0.0",
     lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
+    allow_origins=[
+        "https://linus-2.github.io",
+        "http://localhost",
+        "http://127.0.0.1",
+    ],
     allow_credentials=False,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
 
-# =====================================================
+# ---------------------------------------------------------
 # HTTP ROUTES
-# =====================================================
+# ---------------------------------------------------------
 
 @app.get("/")
 async def home():
     return {
         "name": "KING OF GOLD",
+        "symbol": SYMBOL,
         "status": state["status"],
         "message": "XAU/USD signal backend is running",
     }
@@ -746,59 +737,63 @@ async def home():
 
 @app.get("/health")
 async def health():
+    configured = bool(
+        API_KEY
+        and API_KEY != "PASTE_YOUR_CURRENT_SIFTINGIO_KEY_HERE"
+    )
+
     return {
         "ok": True,
         "status": state["status"],
-        "api_key_configured": bool(API_KEY),
-        "websocket_connected": state["ws_connected"],
+        "api_key_configured": configured,
+        "websocket_connected": (
+            "LIVE" in str(state["status"])
+            or "WAITING" in str(state["status"])
+        ),
         "last_error": state["last_error"],
+        "updated": state["updated"],
     }
 
 
 @app.get("/api/state")
 async def api_state():
-    return state
+    result = dict(state)
 
+    if result.get("quote_time"):
+        result["quote_age"] = max(
+            0,
+            time.time() - result["quote_time"],
+        )
 
-@app.get("/api/candles")
-async def api_candles():
-    return {
-        "symbol": SYMBOL,
-        "candles": state["candles"],
-    }
+    return result
 
 
 @app.get("/quote")
 async def quote():
-    try:
-        return await fetch_rest_quote()
-    except Exception as exc:
-        return {
-            "status": "DATA ERROR",
-            "error": str(exc),
-        }
+    return {
+        "symbol": SYMBOL,
+        "bid": state["bid"],
+        "ask": state["ask"],
+        "last": state["last"],
+        "spread": state["spread"],
+        "quote_age": state["quote_age"],
+    }
 
 
 @app.get("/signal")
 async def signal():
-    if state["signal"]:
-        return state["signal"]
-
-    if state["setup"]:
-        return state["setup"]
-
     return {
-        "symbol": "XAU/USD",
-        "status": state["status"],
+        "setup": state["setup"],
+        "signal": state["signal"],
         "bias": state["bias"],
-        "signal": None,
-        "reason": "Waiting for a valid sniper setup",
+        "status": state["status"],
     }
 
 
-# =====================================================
-# DASHBOARD WEBSOCKET
-# =====================================================
+@app.get("/api/candles")
+async def api_candles():
+    return candles
+
 
 @app.websocket("/ws")
 async def dashboard_websocket(ws: WebSocket):
@@ -819,3 +814,8 @@ async def dashboard_websocket(ws: WebSocket):
 
     except Exception:
         clients.discard(ws)
+
+
+# ---------------------------------------------------------
+# END
+# ---------------------------------------------------------
