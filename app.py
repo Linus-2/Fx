@@ -1,4 +1,3 @@
-
 import asyncio
 import json
 import logging
@@ -20,7 +19,9 @@ from fastapi.middleware.cors import CORSMiddleware
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("king_of_gold")
 
-API_KEY = os.getenv("sft_vrEyngZNWASHSioRz8Lx0Cr_b4bCRrHjSo15amxb5_w", "").strip()
+# Configure this in Render Environment Variables.
+API_KEY = os.getenv("Sft_vrEyngZNWASHSioRz8Lx0Cr_b4bCRrHjSo15amxb5_w", "").strip()
+
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
@@ -230,7 +231,6 @@ def detect_m15_sweep(
     previous_low = min(x["low"] for x in previous)
     previous_high = max(x["high"] for x in previous)
 
-    # Bullish liquidity sweep
     if (
         current["low"] < previous_low
         and current["close"] > previous_low
@@ -240,7 +240,6 @@ def detect_m15_sweep(
             "extreme": current["low"],
         }
 
-    # Bearish liquidity sweep
     if (
         current["high"] > previous_high
         and current["close"] < previous_high
@@ -355,7 +354,6 @@ def build_setup() -> None:
         "setup_type": "H1 + M15 SWEEP + M5 FVG",
     }
 
-    # Do not replace an existing valid waiting setup.
     if active_setup:
         return
 
@@ -465,7 +463,6 @@ async def evaluate_tick() -> None:
 
     direction = active_setup["direction"]
 
-    # Invalidate if price reaches the stop before entry.
     if direction == "BUY" and bid <= active_setup["sl"]:
         active_setup = None
         state["setup"] = None
@@ -493,9 +490,7 @@ async def evaluate_tick() -> None:
         state["status"] = "WAITING FOR ENTRY"
         return
 
-    signal_id = (
-        f"{direction}-{active_setup['created']}"
-    )
+    signal_id = f"{direction}-{active_setup['created']}"
 
     if signal_id == last_signal_id:
         return
@@ -660,7 +655,6 @@ async def candle_loop() -> None:
             await fetch_bars("15m")
             await fetch_bars("5m")
 
-            # Only build a new setup when there isn't one waiting.
             if not active_setup:
                 build_setup()
 
@@ -825,416 +819,3 @@ async def dashboard_websocket(ws: WebSocket):
 
     except Exception:
         clients.discard(ws)
-                  state["updated"] = utc_now()
-
-                        await evaluate_tick()
-                        await broadcast()
-
-                    elif msg.get("f") == "error":
-
-                        state["last_error"] = msg.get(
-                            "message",
-                            "WebSocket error"
-                        )
-
-        except Exception as e:
-
-            state["status"] = "RECONNECTING"
-            state["last_error"] = str(e)
-
-            await broadcast()
-
-            await asyncio.sleep(delay)
-
-            delay = min(
-                delay * 2,
-                60
-            )
-
-
-# =====================================================
-# CANDLE SCANNER
-# =====================================================
-
-async def candle_loop():
-
-    while True:
-
-        try:
-
-            await fetch_bars("1h")
-            await fetch_bars("15m")
-            await fetch_bars("5m")
-
-            build_setup()
-
-            await broadcast()
-
-        except Exception as e:
-
-            state["last_error"] = str(e)
-            state["status"] = "DATA ERROR"
-
-            await broadcast()
-
-        await asyncio.sleep(POLL)
-
-
-# =====================================================
-# STARTUP / SHUTDOWN
-# =====================================================
-
-@app.on_event("startup")
-async def startup():
-
-    app.state.tasks = [
-        asyncio.create_task(websocket_feed()),
-        asyncio.create_task(candle_loop())
-    ]
-
-
-@app.on_event("shutdown")
-async def shutdown():
-
-    for task in getattr(app.state, "tasks", []):
-        task.cancel()
-
-
-# =====================================================
-# HTTP ROUTES
-# =====================================================
-
-@app.get("/")
-async def home():
-
-    return FileResponse(
-        WEB / "index.html"
-    )
-
-
-@app.get("/api/state")
-async def api_state():
-
-    return state
-
-
-@app.get("/health")
-async def health():
-
-    return {
-        "ok": True,
-        "status": state["status"],
-        "key_configured": bool(
-            KEY
-            and KEY != "INSERT_YOUR_NEW_SIFTINGIO_KEY_HERE"
-        )
-    }
-
-
-@app.get("/api/candles")
-async def api_candles():
-
-    return {
-        "symbol": "XAUUSD",
-        "candles": candles
-    }
-
-
-# =====================================================
-# WEBSOCKET ROUTE
-# =====================================================
-
-@app.websocket("/ws")
-async def ws_endpoint(ws: WebSocket):
-
-    await ws.accept()
-
-    clients.add(ws)
-
-    await ws.send_text(
-        json.dumps({
-            "type": "state",
-            "data": state
-        })
-    )
-
-    try:
-
-        while True:
-            await ws.receive_text()
-
-    except WebSocketDisconnect:
-
-        clients.discard(ws)
-
-
-# =====================================================
-# STATIC FRONTEND FILES
-# =====================================================
-
-app.mount(
-    "/",
-    StaticFiles(
-        directory=WEB,
-        html=True
-    ),
-    name="web"
-)
-["setup"] = None
-        state["status"] = "SCANNING"
-        return
-
-    reached = (
-        price <= active_setup["entry"]
-        if direction == "BUY"
-        else price >= active_setup["entry"]
-    )
-
-    if not reached:
-        active_setup["status"] = "WAITING FOR ENTRY"
-        return
-
-    signal_id = f"{direction}-{active_setup['created']}"
-
-    if signal_id == last_signal_id:
-        return
-
-    last_signal_id = signal_id
-
-    signal = {
-        **active_setup,
-        "status": "ENTRY_TRIGGERED",
-        "trigger_price": round(price, 2),
-        "triggered": utc_now(),
-        "signal_id": signal_id
-    }
-
-    state["signal"] = signal
-
-    active_setup = None
-    state["setup"] = None
-    state["status"] = "SIGNAL"
-
-    await notify(
-        f"KING OF GOLD — XAUUSD {direction}\n"
-        f"Entry: {signal['entry']}\n"
-        f"SL: {signal['sl']}\n"
-        f"TP1: {signal['tp1']}\n"
-        f"TP2: {signal['tp2']}\n"
-        f"Reference quote: {price}\n"
-        "Confirm against broker quote before execution."
-    )
-
-
-# =====================================================
-# LIVE WEBSOCKET FEED
-# =====================================================
-
-async def websocket_feed():
-    if not KEY or KEY == "INSERT_YOUR_NEW_SIFTINGIO_KEY_HERE":
-        state["status"] = "CONFIG REQUIRED"
-        state["last_error"] = "SiftingIO API key is missing"
-        await broadcast()
-        return
-
-    delay = 2
-
-    while True:
-        try:
-            async with websockets.connect(
-                WS_URL,
-                ping_interval=20,
-                ping_timeout=20,
-                close_timeout=5
-            ) as ws:
-
-                await ws.send(json.dumps({
-                    "op": "auth",
-                    "key": KEY
-                }))
-
-                ack = json.loads(
-                    await asyncio.wait_for(
-                        ws.recv(),
-                        timeout=8
-                    )
-                )
-
-                if ack.get("f") != "ack":
-                    raise RuntimeError(
-                        f"WebSocket authentication failed: {ack}"
-                    )
-
-                await ws.send(json.dumps({
-                    "op": "subscribe",
-                    "product": "com",
-                    "symbols": ["XAUUSD"]
-                }))
-
-                state["status"] = "LIVE"
-                state["last_error"] = None
-
-                delay = 2
-
-                async for raw in ws:
-                    msg = json.loads(raw)
-
-                    if (
-                        msg.get("f") == "tick"
-                        and msg.get("s") == "XAUUSD"
-                    ):
-                        state["bid"] = msg.get("b")
-                        state["ask"] = msg.get("a")
-
-                        bid = state["bid"]
-                        ask = state["ask"]
-
-                        state["last"] = (
-                            msg.get("p")
-                            or (
-                                (bid + ask) / 2
-                                if bid is not None and ask is not None
-                                else None
-                            )
-                        )
-
-                        state["spread"] = (
-                            round(ask - bid, 3)
-                            if ask is not None and bid is not None
-                            else None
-                        )
-
-                        state["quote_time"] = msg.get("t")
-
-                        state["quote_age"] = (
-                            max(
-                                0,
-                                time.time() - msg["t"] / 1000
-                            )
-                            if msg.get("t")
-                            else None
-                        )
-
-                        state["updated"] = utc_now()
-
-                        await evaluate_tick()
-                        await broadcast()
-
-                    elif msg.get("f") == "error":
-                        state["last_error"] = msg.get(
-                            "message",
-                            "WebSocket error"
-                        )
-
-        except Exception as e:
-            state["status"] = "RECONNECTING"
-            state["last_error"] = str(e)
-
-            await broadcast()
-
-            await asyncio.sleep(delay)
-
-            delay = min(delay * 2, 60)
-
-
-# =====================================================
-# CANDLE SCANNER
-# =====================================================
-
-async def candle_loop():
-    while True:
-        try:
-            await fetch_bars("1h")
-            await fetch_bars("15m")
-            await fetch_bars("5m")
-
-            build_setup()
-
-            await broadcast()
-
-        except Exception as e:
-            state["last_error"] = str(e)
-            state["status"] = "DATA ERROR"
-
-            await broadcast()
-
-        await asyncio.sleep(POLL)
-
-
-# =====================================================
-# STARTUP / SHUTDOWN
-# =====================================================
-
-@app.on_event("startup")
-async def startup():
-    app.state.tasks = [
-        asyncio.create_task(websocket_feed()),
-        asyncio.create_task(candle_loop())
-    ]
-
-
-@app.on_event("shutdown")
-async def shutdown():
-    for task in getattr(app.state, "tasks", []):
-        task.cancel()
-
-
-# =====================================================
-# HTTP ROUTES
-# =====================================================
-
-@app.get("/")
-async def home():
-    return FileResponse(WEB / "index.html")
-
-
-@app.get("/api/state")
-async def api_state():
-    return state
-
-
-@app.get("/health")
-async def health():
-    return {
-        "ok": True,
-        "status": state["status"],
-        "key_configured": bool(
-            KEY and KEY != "INSERT_YOUR_NEW_SIFTINGIO_KEY_HERE"
-        )
-    }
-
-
-# =====================================================
-# WEBSOCKET ROUTE
-# =====================================================
-
-@app.websocket("/ws")
-async def ws_endpoint(ws: WebSocket):
-    await ws.accept()
-
-    clients.add(ws)
-
-    await ws.send_text(
-        json.dumps({
-            "type": "state",
-            "data": state
-        })
-    )
-
-    try:
-        while True:
-            await ws.receive_text()
-
-    except WebSocketDisconnect:
-        clients.discard(ws)
-
-
-# =====================================================
-# STATIC FRONTEND FILES
-# =====================================================
-
-app.mount(
-    "/",
-    StaticFiles(directory=WEB, html=True),
-    name="web"
-)
