@@ -1,10 +1,91 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#101820"><link rel="manifest" href="/static/manifest.json"><link rel="stylesheet" href="/static/style.css"><title>KING OF GOLD</title></head>
-<body><header><div><small>INSTITUTIONAL GOLD SIGNAL DESK</small><h1>KING <span>OF GOLD</span></h1></div><div id="status" class="pill">CONNECTING</div></header>
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101820">
+
+<link rel="manifest" href="./manifest.json">
+<link rel="stylesheet" href="./style.css">
+
+<title>KING OF GOLD</title>
+</head>
+<body>
+
+<header>
+  <div>
+    <small>INSTITUTIONAL GOLD SIGNAL DESK</small>
+    <h1>KING <span>OF GOLD</span></h1>
+  </div>
+  <div id="status" class="pill">CONNECTING</div>
+</header>
+
 <main>
-<section class="hero"><div class="label">XAU/USD · SPOT GOLD</div><div id="price" class="price">--</div><div class="sub">BID <b id="bid">--</b> · ASK <b id="ask">--</b> · SPREAD <b id="spread">--</b></div><div class="sub">QUOTE AGE <b id="age">--</b></div></section>
-<section class="grid"><article><label>H1 DIRECTION</label><strong id="bias">UNKNOWN</strong></article><article><label>ENGINE</label><strong id="engine">STARTING</strong></article></section>
-<section class="panel"><div class="row"><h2>SNIPER SETUP</h2><span id="setupStatus" class="pill">SCANNING</span></div><div id="setupText" class="muted">Waiting for sufficient market history and a confirmed setup.</div><div class="levels"><div><label>DIRECTION</label><b id="direction">--</b></div><div><label>ENTRY</label><b id="entry">--</b></div><div><label>STOP LOSS</label><b id="sl">--</b></div><div><label>TP1</label><b id="tp1">--</b></div><div><label>TP2</label><b id="tp2">--</b></div><div><label>R:R</label><b id="rr">--</b></div></div></section>
-<section class="panel"><div class="row"><h2>LATEST SIGNAL</h2><span class="pill" id="signalStatus">NONE</span></div><div id="signalText" class="muted">No confirmed entry yet. The engine will keep scanning.</div></section>
-<section class="panel"><h2>RISK SETTINGS</h2><div class="levels"><div><label>RISK PER TRADE</label><b>$0.50</b></div><div><label>BASE EQUITY</label><b>$50</b></div><div><label>RISK RATE</label><b>1%</b></div><div><label>MINIMUM R:R</label><b>1:1.5</b></div></div><p class="muted">Signals are alerts only. Confirm the executable quote, contract size and tick value with your broker before placing a trade.</p></section>
-<section class="panel"><h2>DATA / DIAGNOSTICS</h2><div id="error" class="muted">No errors reported.</div><div class="muted" id="updated"></div></section>
-</main><footer>Market data is a reference feed. No order execution. Paper-test before live use.</footer><script src="/static/app.js"></script></body></html>
+<section class="hero">
+  <div class="label">XAU/USD · SPOT GOLD</div>
+  <div id="price" class="price">--</div>
+  <div class="sub">BID <b id="bid">--</b> · ASK <b id="ask">--</b> · SPREAD <b id="spread">--</b></div>
+  <div class="sub">QUOTE AGE <b id="age">--</b></div>
+</section>
+
+<section class="grid">
+  <article>
+    <label>H1 DIRECTION</label>
+    <strong id="bias">UNKNOWN</strong>
+  </article>
+  <article>
+    <label>ENGINE</label>
+    <strong id="engine">STARTING</strong>
+  </article>
+</section>
+
+<section class="panel">
+  <div class="row">
+    <h2>SNIPER SETUP</h2>
+    <span id="setupStatus" class="pill">SCANNING</span>
+  </div>
+  <div id="setupText" class="muted">Waiting for sufficient market history and a confirmed setup.</div>
+  <div class="levels">
+    <div><label>DIRECTION</label><b id="direction">--</b></div>
+    <div><label>ENTRY</label><b id="entry">--</b></div>
+    <div><label>STOP LOSS</label><b id="sl">--</b></div>
+    <div><label>TP1</label><b id="tp1">--</b></div>
+    <div><label>TP2</label><b id="tp2">--</b></div>
+    <div><label>R:R</label><b id="rr">--</b></div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="row">
+    <h2>LATEST SIGNAL</h2>
+    <span class="pill" id="signalStatus">NONE</span>
+  </div>
+  <div id="signalText" class="muted">No confirmed entry yet. The engine will keep scanning.</div>
+</section>
+
+<section class="panel">
+  <h2>RISK SETTINGS</h2>
+  <div class="levels">
+    <div><label>RISK PER TRADE</label><b>$0.50</b></div>
+    <div><label>BASE EQUITY</label><b>$50</b></div>
+    <div><label>RISK RATE</label><b>1%</b></div>
+    <div><label>MINIMUM R:R</label><b>1:1.5</b></div>
+  </div>
+  <p class="muted">Signals are alerts only. Confirm executable quotes, contract size and tick value with your broker before trading.</p>
+</section>
+
+<section class="panel">
+  <h2>DATA / DIAGNOSTICS</h2>
+  <div id="error" class="muted">No errors reported.</div>
+  <div class="muted" id="updated"></div>
+</section>
+</main>
+
+<footer>
+Market data is a reference feed. No order execution. Paper-test before live use.
+</footer>
+
+<script src="./app.js"></script>
+</body>
+</html>
