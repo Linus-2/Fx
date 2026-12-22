@@ -1,475 +1,165 @@
-
-import os
 import asyncio
-import json
+import logging
+import os
 import time
-
-from datetime import datetime, timezone, timedelta
-from pathlib import Path
-from typing import Any
+from contextlib import asynccontextmanager
+from typing import Any, Literal
 
 import httpx
-import websockets
-
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("king_of_gold")
+
+SIFTING_API_KEY = os.getenv("sft_vrEyngZNWASHSioRz8Lx0Cr_b4bCRrHjSo15amxb5_w", "")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", "*").split(",")
+    if origin.strip()
+]
+
+COOLDOWN_SECONDS = 900
+BASE_EQUITY = 50.0
+RISK_FRACTION = 0.01  # $0.50 per trade at $50 equity
+
+state: dict[str, Any] = {
+    "last_quote": None,
+    "last_signal": None,
+    "last_alert_ts": 0.0,
+    "ws_connected": False,
+}
 
 
-# =====================================================
-# KING OF GOLD — CONFIGURATION
-# =====================================================
+class SignalResponse(BaseModel):
+    symbol: str = "XAU/USD"
+    side: Literal["BUY", "SELL", "HOLD"]
+    entry: float | None = None
+    stop_loss: float | None = None
+    take_profit: float | None = None
+    risk_usd: float = round(BASE_EQUITY * RISK_FRACTION, 2)
+    reason: str
 
-# Insert your rotated SiftingIO key here.
-KEY = "sft_vrEyngZNWASHSioRz8Lx0Cr_b4bCRrHjSo15amxb5_w"
 
-BASE = "https://api.sifting.io"
-WS_URL = "wss://stream.sifting.io/ws/v1"
+async def send_telegram_alert(message: str) -> None:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    now = time.time()
+    if now - float(state["last_alert_ts"]) < COOLDOWN_SECONDS:
+        return
 
-RISK_USD = float(os.getenv("RISK_USD", "0.50"))
-MIN_RR = float(os.getenv("MIN_RR", "1.5"))
-MAX_AGE = int(os.getenv("MAX_QUOTE_AGE_SECONDS", "30"))
-MAX_SPREAD = float(os.getenv("MAX_SPREAD", "1.00"))
-POLL = int(os.getenv("POLL_CANDLES_SECONDS", "30"))
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message}
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(url, json=payload)
+            resp.raise_for_status()
+            state["last_alert_ts"] = now
+    except httpx.HTTPError as exc:
+        logger.warning("Telegram alert failed: %s", exc)
 
-app = FastAPI(
-    title="KING OF GOLD API",
-    version="1.0.3"
-)
 
-# =====================================================
-# CORS
-# =====================================================
+async def fetch_rest_quote(asset: str = "fx", symbol: str = "XAUUSD") -> dict[str, Any]:
+    if not SIFTING_API_KEY:
+        raise HTTPException(status_code=503, detail="SIFTING_API_KEY is not configured")
 
+    url = f"https://api.sifting.io/v1/last/quote/{asset}/{symbol}"
+    headers = {"X-API-Key": SIFTING_API_KEY}
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.get(url, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+        state["last_quote"] = data
+        return data
+
+
+def compute_signal(price: float | None, atr: float = 2.0) -> SignalResponse:
+    if price is None:
+        return SignalResponse(side="HOLD", reason="No price available yet")
+
+    risk_usd = round(BASE_EQUITY * RISK_FRACTION, 2)
+    stop_distance = max(atr, 0.5)
+    target_distance = stop_distance * 1.5
+
+    # Replace this placeholder with your real H1/M5 EMA + RSI evaluation
+    signal = SignalResponse(
+        side="HOLD",
+        entry=round(price, 2),
+        stop_loss=round(price - stop_distance, 2),
+        take_profit=round(price + target_distance, 2),
+        risk_usd=risk_usd,
+        reason="Awaiting confirmed H1 bias and M5 EMA/RSI setup",
+    )
+    state["last_signal"] = signal.model_dump()
+    return signal
+
+
+async def ws_keepalive_loop() -> None:
+    """Placeholder background loop so Render stays clean without crashing on startup."""
+    backoff = 2.0
+    while True:
+        try:
+            state["ws_connected"] = False
+            await asyncio.sleep(55.0)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("Stream loop error: %s", exc)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2.0, 60.0)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task = asyncio.create_task(ws_keepalive_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+app = FastAPI(title="King of Gold Signal Desk", lifespan=lifespan)
+
+allow_wildcard = ALLOWED_ORIGINS == ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://linus-2.github.io"
-    ],
-    allow_credentials=False,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=not allow_wildcard,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-WEB = Path(__file__).resolve().parent
 
-clients: set[WebSocket] = set()
-
-state = {
-    "status": "STARTING",
-    "symbol": "XAUUSD",
-    "bid": None,
-    "ask": None,
-    "last": None,
-    "spread": None,
-    "quote_time": None,
-    "quote_age": None,
-    "bias": "UNKNOWN",
-    "setup": None,
-    "signal": None,
-    "last_error": None,
-    "updated": None,
-    "risk_usd": RISK_USD
-}
-
-candles = {
-    "1h": [],
-    "15m": [],
-    "5m": []
-}
-
-active_setup = None
-last_signal_id = None
-
-
-# =====================================================
-# UTILITIES
-# =====================================================
-
-def utc_now():
-    return datetime.now(timezone.utc).isoformat()
-
-
-async def broadcast():
-    dead = []
-
-    payload = json.dumps({
-        "type": "state",
-        "data": state
-    })
-
-    for ws in list(clients):
-        try:
-            await ws.send_text(payload)
-        except Exception:
-            dead.append(ws)
-
-    for ws in dead:
-        clients.discard(ws)
-
-
-async def notify(message: str):
-    token = os.getenv("TELEGRAM_BOT_TOKEN")
-    chat = os.getenv("TELEGRAM_CHAT_ID")
-
-    if not token or not chat:
-        return
-
-    try:
-        async with httpx.AsyncClient(timeout=10) as c:
-            response = await c.post(
-                f"https://api.telegram.org/bot{token}/sendMessage",
-                json={
-                    "chat_id": chat,
-                    "text": message
-                }
-            )
-
-            response.raise_for_status()
-
-    except Exception as e:
-        state["last_error"] = f"Telegram: {e}"
-
-
-# =====================================================
-# HISTORICAL DATA PARSING
-# =====================================================
-
-def rows_from_payload(data: Any):
-    if isinstance(data, list):
-        return data
-
-    if isinstance(data, dict):
-        for key in ("bars", "data", "results", "items"):
-            value = data.get(key)
-
-            if isinstance(value, list):
-                return value
-
-            if isinstance(value, dict):
-                result = rows_from_payload(value)
-
-                if result:
-                    return result
-
-    return []
-
-
-def normalize_bar(x):
-    if isinstance(x, list) and len(x) >= 5:
-        try:
-            return {
-                "t": x[0],
-                "o": float(x[1]),
-                "h": float(x[2]),
-                "l": float(x[3]),
-                "c": float(x[4]),
-                "v": float(x[5]) if len(x) > 5 else 0
-            }
-        except (TypeError, ValueError):
-            return None
-
-    if not isinstance(x, dict):
-        return None
-
-    def pick(*keys):
-        for key in keys:
-            if key in x:
-                return x[key]
-        return None
-
-    try:
-        return {
-            "t": pick("t", "time", "timestamp", "ts"),
-            "o": float(pick("o", "open")),
-            "h": float(pick("h", "high")),
-            "l": float(pick("l", "low")),
-            "c": float(pick("c", "close")),
-            "v": float(pick("v", "volume") or 0)
-        }
-
-    except (TypeError, ValueError):
-        return None
-
-
-# =====================================================
-# HTTP API REQUEST
-# =====================================================
-
-async def get_json(path, params=None):
-
-    if (
-        not KEY
-        or KEY == "INSERT_YOUR_NEW_SIFTINGIO_KEY_HERE"
-    ):
-        raise RuntimeError(
-            "SIFTINGIO API key is not configured"
-        )
-
-    async with httpx.AsyncClient(timeout=20) as c:
-
-        response = await c.get(
-            BASE + path,
-            params=params,
-            headers={
-                "X-API-Key": KEY,
-                "Accept": "application/json",
-                "Accept-Encoding": "gzip"
-            }
-        )
-
-        if response.is_error:
-            raise RuntimeError(
-                f"SiftingIO HTTP {response.status_code}: "
-                f"{response.text[:1000]}"
-            )
-
-        try:
-            return response.json()
-
-        except ValueError:
-            raise RuntimeError(
-                "SiftingIO returned invalid JSON"
-            )
-
-
-# =====================================================
-# HISTORICAL CANDLE FETCHER
-# =====================================================
-
-async def fetch_bars(interval):
-
-    end = datetime.now(timezone.utc)
-    start = end - timedelta(days=30)
-
-    params = {
-        "start": start.strftime("%Y-%m-%d"),
-        "end": end.strftime("%Y-%m-%d"),
-        "interval": interval,
-        "limit": 200
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "ws_connected": state["ws_connected"],
+        "has_api_key": bool(SIFTING_API_KEY),
     }
 
-    data = await get_json(
-        "/v1/hist/commodities/XAUUSD/bars",
-        params
-    )
 
-    parsed = [
-        normalize_bar(x)
-        for x in rows_from_payload(data)
-    ]
+@app.get("/quote")
+async def get_quote() -> dict[str, Any]:
+    return await fetch_rest_quote()
 
-    parsed = [
-        x for x in parsed
-        if x is not None
-    ]
 
-    parsed.sort(key=lambda x: str(x["t"]))
-
-    if not parsed:
-        raise RuntimeError(
-            f"No parseable {interval} candles returned by SiftingIO"
+@app.get("/signal", response_model=SignalResponse)
+async def get_signal() -> SignalResponse:
+    quote = state.get("last_quote") or {}
+    raw_price = quote.get("price") or quote.get("mid") or quote.get("ask")
+    price = float(raw_price) if isinstance(raw_price, (int, float)) else None
+    signal = compute_signal(price)
+    if signal.side in ("BUY", "SELL"):
+        await send_telegram_alert(
+            f"{signal.side} XAU/USD @ {signal.entry} | SL {signal.stop_loss} | TP {signal.take_profit}"
         )
+    return signal
 
-    candles[interval] = parsed
-
-    return parsed
-
-
-# =====================================================
-# TECHNICAL INDICATORS
-# =====================================================
-
-def ema(values, period):
-
-    if len(values) < period:
-        return None
-
-    k = 2 / (period + 1)
-
-    value = sum(values[:period]) / period
-
-    for x in values[period:]:
-        value = x * k + value * (1 - k)
-
-    return value
-
-
-def atr(bars, period=14):
-
-    if len(bars) < period + 1:
-        return None
-
-    ranges = []
-
-    for i in range(1, len(bars)):
-
-        current = bars[i]
-        previous = bars[i - 1]
-
-        ranges.append(max(
-            current["h"] - current["l"],
-            abs(current["h"] - previous["c"]),
-            abs(current["l"] - previous["c"])
-        ))
-
-    return sum(ranges[-period:]) / period
-
-
-# =====================================================
-# SNIPER SETUP ENGINE
-# =====================================================
-
-def build_setup():
-
-    global active_setup
-
-    h1 = candles["1h"]
-    m15 = candles["15m"]
-    m5 = candles["5m"]
-
-    if min(len(h1), len(m15), len(m5)) < 55:
-
-        state["bias"] = "INSUFFICIENT HISTORY"
-        state["setup"] = None
-        active_setup = None
-
-        return
-
-    closes = [b["c"] for b in h1]
-
-    e20 = ema(closes, 20)
-    e50 = ema(closes, 50)
-
-    bias = (
-        "BULLISH"
-        if e20 is not None
-        and e50 is not None
-        and e20 > e50
-        and closes[-1] > e20
-
-        else "BEARISH"
-        if e20 is not None
-        and e50 is not None
-        and e20 < e50
-        and closes[-1] < e20
-
-        else "NEUTRAL"
-    )
-
-    state["bias"] = bias
-
-    if bias == "NEUTRAL":
-
-        active_setup = None
-        state["setup"] = None
-
-        return
-
-    recent = m15[-12:-1]
-    last = m15[-1]
-
-    prior_low = min(x["l"] for x in recent)
-    prior_high = max(x["h"] for x in recent)
-
-    long_ok = (
-        bias == "BULLISH"
-        and last["l"] < prior_low
-        and last["c"] > max(
-            x["h"] for x in recent[-5:]
-        )
-    )
-
-    short_ok = (
-        bias == "BEARISH"
-        and last["h"] > prior_high
-        and last["c"] < min(
-            x["l"] for x in recent[-5:]
-        )
-    )
-
-    if not long_ok and not short_ok:
-
-        active_setup = None
-        state["setup"] = None
-
-        return
-
-    direction = "BUY" if long_ok else "SELL"
-
-    gap = None
-
-    for i in range(max(2, len(m5) - 8), len(m5)):
-
-        a = m5[i - 2]
-        b = m5[i - 1]
-        c = m5[i]
-
-        if direction == "BUY" and c["l"] > a["h"]:
-            gap = (a["h"], c["l"])
-
-        elif direction == "SELL" and c["h"] < a["l"]:
-            gap = (c["h"], a["l"])
-
-    if not gap:
-
-        active_setup = None
-        state["setup"] = None
-
-        return
-
-    entry = round(
-        (gap[0] + gap[1]) / 2,
-        2
-    )
-
-    volatility = atr(m5) or (gap[1] - gap[0])
-
-    sweep_extreme = (
-        min(x["l"] for x in m15[-12:])
-        if direction == "BUY"
-        else max(x["h"] for x in m15[-12:])
-    )
-
-    buffer = max(
-        volatility * 0.15,
-        0.15
-    )
-
-    sl = (
-        round(sweep_extreme - buffer, 2)
-        if direction == "BUY"
-        else round(sweep_extreme + buffer, 2)
-    )
-
-    distance = abs(entry - sl)
-
-    if distance <= 0:
-        return
-
-    tp1 = round(
-        entry
-        + (1 if direction == "BUY" else -1)
-        * distance * 1.5,
-        2
-    )
-
-    tp2 = round(
-        entry
-        + (1 if direction == "BUY" else -1)
-        * distance * 2.5,
-        2
-    )
-
-    active_setup = {
-        "direction": direction,
-        "entry": entry,
-        "sl": sl,
-        "tp1": tp1,
-        "tp2": tp2,
-        "risk_distance": round(distance, 2),
-        "rr1": 1.5,
         "rr2": 2.5,
         "created": utc_now(),
         "status": "WAITING",
