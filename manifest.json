@@ -1,7 +1,9 @@
+
 {
   "name": "KING OF GOLD",
   "short_name": "King of Gold",
-  "start_url": "/",
+  "start_url": "/Fx/",
+  "scope": "/Fx/",
   "display": "standalone",
   "background_color": "#0b1118",
   "theme_color": "#101820",
