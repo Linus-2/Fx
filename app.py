@@ -30,11 +30,7 @@ log = logging.getLogger("king-of-gold")
 
 # Prefer a Render environment variable.
 # Alternatively, paste your NEW key between the quotation marks.
-API_KEY = os.getenv(
-    "SIFTING_API_KEY",
-    "Sft_vrEyngZNWASHSioRz8Lx0Cr_b4bCRrHjSo15amxb5_w",
-).strip()
-
+API_KEY = "Sft_vrEyngZNWASHSioRz8Lx0Cr_b4bCRrHjSo15amxb5_w".strip()
 API_BASE = "https://api.sifting.io"
 WS_URL = "wss://stream.sifting.io/ws/v1"
 
